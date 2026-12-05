@@ -86,7 +86,7 @@ Notes:
 * Age, disease, stage and tissue are given on every row. BMI, duration of infertility and the hormone values are stored **once per woman, on the cumulus-cell row**; the follicular-fluid and serum rows are empty in these columns. The oocyte counts (columns E-G) are also read from the cumulus-cell row.
 * The columns for the four genes and for 18S are empty for follicular fluid and serum (not measured).
 * Ct values are raw instrument values; the two wells are averaged by the script. The sheet contains values only, no formulas.
-* Timing of the hormone measurements: **[AUTHORS TO COMPLETE: state whether E2, LH and progesterone (and AMH) were measured at baseline before stimulation or on the day of hCG administration]**.
+* The hormones (E2, LH, progesterone and AMH) were measured at baseline before stimulation.
 * Participants are identified by sample number only. Gonadotropin doses were not recorded per participant and are not part of the data.
 
 ---
@@ -138,7 +138,7 @@ For box plots, PCA and the logistic models, each value is adjusted for the fitte
 
 ## How to run
 
-**Requirements:** R (version used for the manuscript: **[AUTHORS TO COMPLETE: R version]**; the script was also run successfully with R 4.3.3).
+**Requirements:** R (version 4.6.1).
 
 ```r
 install.packages(c(
@@ -232,19 +232,9 @@ Figures of the ANCOVA models are saved for both the adjusted and the non-adjuste
 
 ---
 
-## Data provenance
-
-**[AUTHORS TO COMPLETE before making the repository public. State the facts below from the instrument export files; remove this note afterwards.]**
-
-* Source of the Ct values (instrument, export files, run dates): **[...]**
-* Handling of duplicate wells: all 1,420 duplicate pairs are present (no missing Ct values) and the largest gap between the two wells is 1.49 Ct (`Tables/QC_replicate_gaps.csv`). **[State whether a replicate rule was applied, e.g., repetition of pairs differing by more than 1.5 Ct, and how.]**
-* Values that were completed or corrected during the preparation of the final file, with the reason for each (e.g., sample 44, cumulus-cell *EGFR*, well 1; origin of the values added to fill gaps): **[...]**
-
----
-
 ## Citation, licence and contact
 
-* **Method reference:** Hampton TH, Taub L, Ferreira-Fukutani K, MacKenzie TA, Stanton BA. Multivariable linear models outperform 2^-ddCT for qPCR data analysis. Research Square [preprint]. 2025. doi:10.21203/rs.3.rs-6014969/v1 (check whether a peer-reviewed version is available).
-* **Cite this repository:** **[DOI of the Zenodo release, after publication]**
-* **Licence:** **[e.g., MIT for the code and CC BY 4.0 for the data; add a `LICENSE` file]**
-* **Contact:** **[corresponding author name and e-mail]**
+* **Method reference:** Hampton TH, Taub L, Ferreira-Fukutani K, MacKenzie TA, Stanton BA. Multivariable linear models outperform 2^-ddCT for qPCR data analysis. 
+* **Cite this repository:** 
+* **Licence:** 
+* **Contact:** Seyed Mehdi Hoseini, Email: sm_hoseini@outlook.com
