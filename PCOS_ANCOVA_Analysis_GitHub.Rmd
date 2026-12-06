@@ -1,0 +1,876 @@
+---
+title: "miRNA and gene expression in PCOS and oocyte maturation: ANCOVA-normalized analysis"
+output:
+  github_document:
+    toc: true
+    toc_depth: 2
+    html_preview: false
+  html_document:
+    toc: true
+    toc_float: true
+    df_print: paged
+---
+
+```{r knitr-setup, include = FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.path = "figures/", dpi = 150, fig.align = "center")
+```
+
+This document reproduces the full analysis of the study of four miRNAs (miR-1-3p, miR-181a-5p, miR-133b, miR-128-3p) and four genes (FN1, VCAM1, EGFR, PPARGC1A) in cumulus cells, follicular fluid and serum of women with PCOS and women with male-factor infertility (MF), in relation to oocyte maturation group (GV-predominant vs MII-predominant). It starts from the **raw Ct values** and normalizes them with an **ANCOVA** model instead of 2^-ddCt values. Clinical and hormonal data (age, BMI, E2, AMH, LH, progesterone, oocyte counts) are read from the same data sheet.
+
+**Every analysis is presented twice:** as a **non-adjusted** model and as a model **adjusted for age and BMI** (the primary model, `primary_model` in the setup chunk). An exploratory model that additionally includes E2, LH and progesterone is saved in the tables. The report displays the primary model; figures for the non-adjusted model are saved in `Plots/` with the suffix `_nonadjusted`.
+
+**How to render:** open this file in RStudio and click *Knit*, or run `rmarkdown::render("PCOS_ANCOVA_Analysis_GitHub.Rmd")` from the repository root. The data file is expected at `Data/FINAL_Data_PCOS_MF.xlsx`. Tables are written to `Tables/`, figures to `Plots/` (and shown below).
+
+## Overview of the approach
+
+For every target and sample type the models are
+
+```
+y = -Ct(target)
+Non-adjusted:  y ~ Disease + Stage + Disease:Stage + RefCt
+Adjusted:      y ~ Disease + Stage + Disease:Stage + RefCt + Age + BMI
+```
+
+* `y` is on a log2 scale: +1 unit = two-fold higher expression (assuming doubling per cycle).
+* `RefCt` is the Ct of the reference gene (18S for genes, SNORD43 for miRNAs). Because it enters as a covariate, the data decide how strongly the reference corrects the target (a slope of 1 would equal the usual dCt; 0 means the reference carries no information).
+* Disease (PCOS vs MF) and Stage (GV vs MII) are coded +0.5 / -0.5, so the coefficients are *PCOS minus MF averaged over stage*, *GV minus MII averaged over disease*, and the *interaction* (the GV-MII difference in PCOS minus that in MF). Age and BMI enter as z-scores.
+* Tests use robust (HC3) standard errors; FDR (Benjamini-Hochberg) is applied across all targets x 3 terms within each sample type, separately for each model.
+* A result is called **supported** only if it is also significant with the conventional dCt method (fitted with the same covariates), with the same direction.
+* The gonadotropin dose is not modelled: individual doses were not recorded and differ systematically between groups (individualized, lower doses in PCOS), so the disease effect also reflects clinical management.
+
+## 1. Setup
+
+Loads the packages, sets the file paths, the primary model and a fixed random seed, and creates the output folders. `plot_both()` saves a base-R figure to `Plots/` and also draws it in this document.
+
+```{r packages-settings}
+suppressMessages({
+    library(dplyr)
+    library(tidyr)
+    library(tibble)
+    library(ggplot2)
+    library(emmeans)
+    library(car)
+    library(lmtest)
+    library(sandwich)
+    library(readxl)
+    library(here)
+    library(RColorBrewer)
+    library(heatmaply)
+    library(factoextra)
+    library(pROC)
+})
+has_hrbr    <- requireNamespace("hrbrthemes", quietly = TRUE)
+has_logistf <- requireNamespace("logistf", quietly = TRUE)
+
+# Project root is found AUTOMATICALLY by the `here` package, so the SAME script
+# runs unchanged on your PC and from a fresh GitHub clone:
+#   - locally:  the folder containing PCOS_ANCOVA_analysis.Rproj (or an empty .here file)
+#   - GitHub:   the repository root (commit the .Rproj or .here file for this to work)
+project_dir <- here::here()
+raw_file <- here::here("Data", "FINAL_Data_PCOS_MF.xlsx")   # raw Ct, clinical and hormone data   # raw Ct sheet, now including Age
+if (!file.exists(raw_file)) stop("Raw Ct file not found:\n  ", raw_file,
+                                 "\nPlace the file in Data/ inside the project root (the folder with the .Rproj or .here file).", call. = FALSE)
+setwd(project_dir)                                 # for running chunk by chunk in RStudio
+knitr::opts_knit$set(root.dir = project_dir)       # for Knit: makes the project root the working directory of ALL later chunks
+set.seed(2026)
+primary_model <- "adjusted"   # model shown in the report: "adjusted" (age, BMI) or "nonadjusted"
+fig_mod <- primary_model; fig_show <- TRUE   # used by the figure functions (set automatically)
+P <- function(path) sub("\\.png$", paste0("_", fig_mod, ".png"), path)   # adds the model suffix to figure file names                                   # reproducible bootstrap & CV in section 10
+
+dirs <- c("Tables", "Plots/Box Plots", "Plots/PCA", "Plots/Linear Regression",
+          "Plots/Logistic Regression", "Plots/AddedVariablePlots", "Plots/QC")
+for (d in dirs) dir.create(file.path(".", d), recursive = TRUE, showWarnings = FALSE)
+```
+
+```{r helper-plot-both}
+# Save a base-R plot to a PNG file AND draw it in the rendered document
+plot_both <- function(file, width = 2560, height = 1440, res = 200, expr, show = fig_show) {
+    e <- substitute(expr); env <- parent.frame()
+    png(filename = file, width = width, height = height, res = res, type = "cairo")
+    eval(e, env)
+    dev.off()
+    if (show) eval(e, env)
+}
+```
+
+## 2. Raw Ct and clinical data
+
+Reads the data sheet: sample information (columns A-H), the duplicate-well Ct values of 10 assays (20 columns) and six clinical columns (BMI, duration of infertility, E2, AMH, LH, progesterone). The clinical values are stored once per woman, on the cumulus-cell rows. The layout of the sheet is checked before the data are used.
+
+```{r read-raw-ct}
+assay_order <- c("FN1", "PPARGC1A", "VCAM1", "EGFR", "S18", "miR.1.3p",
+                 "miR128.3p", "miR.181a.5p", "miR.133b", "SNORD43")   # column order in the sheet
+hdr <- names(read_excel(raw_file, n_max = 0, .name_repair = "minimal"))
+stopifnot(length(hdr) >= 34,
+          identical(hdr[c(1:8, 29:34)],
+                    c("Patients", "Age", "Disease", "Stage", "COC number", "MII number", "GV number", "Tissue",
+                      "BMI", "Duration of infertility", "E2", "AMH", "LH", "Progesterone")))
+raw <- read_excel(raw_file, skip = 2, col_names = FALSE, .name_repair = "minimal")[, 1:34]
+colnames(raw) <- c("SampleID", "Age", "Disease", "Stage", "COC", "MII", "GV", "Tissue",
+                   unlist(lapply(assay_order, function(a) paste0(a, c("_ct1", "_ct2")))),
+                   "BMI", "InfertDur", "E2", "AMH", "LH", "P4")
+raw <- raw %>% filter(!is.na(SampleID)) %>%
+    mutate(across(-c(SampleID, Disease, Stage, Tissue), as.numeric))
+
+data <- raw[, c("SampleID", "Age", "Disease", "Stage", "Tissue")]
+for (a in assay_order) {
+    m <- rowMeans(raw[, paste0(a, c("_ct1", "_ct2"))], na.rm = TRUE)
+    data[[a]] <- ifelse(is.nan(m), NA_real_, m)       # mean of duplicate wells
+}
+data$Disease <- factor(data$Disease, levels = c("MF", "Pcos"))
+data$Stage   <- factor(data$Stage,   levels = c("MII", "GV"))
+
+# one row per woman: clinical and hormone data (stored on the cumulus-cell rows); z-scores for the covariates
+clin <- raw %>% filter(Tissue == "Cumulus") %>%
+    select(SampleID, Age, Disease, Stage, COC, MII, GV, BMI, InfertDur, E2, AMH, LH, P4) %>%
+    mutate(Disease = factor(Disease, levels = c("MF", "Pcos")), Stage = factor(Stage, levels = c("MII", "GV"))) %>%
+    mutate(across(c(Age, BMI, E2, AMH, LH, P4), ~ as.numeric(scale(.x)), .names = "{.col}_z"))
+stopifnot(nrow(clin) == n_distinct(raw$SampleID),
+          !anyNA(clin[, c("Age", "BMI", "E2", "AMH", "LH", "P4", "COC", "MII", "GV")]))
+use_age <- TRUE
+cat("Samples:", nrow(data), "| women:", nrow(clin), "| clinical data complete:", TRUE, "\n")
+```
+
+### 2.1 Baseline characteristics (Table 1)
+
+Median (interquartile range) by disease group and by maturation group, with Mann-Whitney U tests. 
+
+```{r table1}
+vars <- c(Age = "Age (years)", BMI = "BMI (kg/m2)", InfertDur = "Duration of infertility (years)",
+          AMH = "AMH (ng/mL)", E2 = "E2 (pg/mL)", LH = "LH (mIU/mL)", P4 = "Progesterone (ng/mL)",
+          COC = "COCs retrieved (n)", MII = "MII oocytes (n)", GV = "GV oocytes (n)")
+mi <- function(x) sprintf("%.1f (%.1f-%.1f)", median(x), quantile(x, 0.25), quantile(x, 0.75))
+mw <- function(x, g) wilcox.test(x ~ g, exact = FALSE)$p.value
+n_by <- table(clin$Disease); n_st <- table(clin$Stage)
+table1 <- bind_rows(lapply(names(vars), function(v) {
+    x <- clin[[v]]
+    tibble(Variable = vars[[v]],
+           PCOS = mi(x[clin$Disease == "Pcos"]), MF = mi(x[clin$Disease == "MF"]), P_PCOS_vs_MF = mw(x, clin$Disease),
+           `GV-predominant` = mi(x[clin$Stage == "GV"]), `MII-predominant` = mi(x[clin$Stage == "MII"]), P_GV_vs_MII = mw(x, clin$Stage))
+}))
+colnames(table1)[2:3] <- c(paste0("PCOS (n = ", n_by[["Pcos"]], ")"), paste0("MF (n = ", n_by[["MF"]], ")"))
+colnames(table1)[5:6] <- c(paste0("GV-predominant (n = ", n_st[["GV"]], ")"), paste0("MII-predominant (n = ", n_st[["MII"]], ")"))
+table1 <- bind_rows(table1, tibble(Variable = "HMG dose (IU/day)", .rows = 1) %>%
+    mutate(!!colnames(table1)[2] := "individualized; lower (typically 150-225)", !!colnames(table1)[3] := "individualized; higher (up to 300)",
+           !!colnames(table1)[5] := "not recorded", !!colnames(table1)[6] := "not recorded"))
+write.csv(table1, "./Tables/Table1_baseline_characteristics.csv", row.names = FALSE)
+knitr::kable(table1, digits = 3, caption = "Baseline characteristics; median (interquartile range)")
+
+by4 <- clin %>% group_by(Disease, Stage) %>%
+    summarise(n = n(), across(c(Age, BMI, AMH, E2, LH, P4, COC), median), .groups = "drop")
+write.csv(by4, "./Tables/Table1_medians_by_disease_and_stage.csv", row.names = FALSE)
+knitr::kable(by4, digits = 1, caption = "Medians by disease and maturation group")
+```
+
+### 2.2 Check of the oocyte-stage classification rule
+
+Participants were classified as GV- or MII-predominant when at least 70% of the oocytes with an identifiable stage (GV or MII) were at that stage. The check also shows what the rule would give if all retrieved COCs were the denominator.
+
+```{r stage-check}
+stage_chk <- clin %>% mutate(
+    n_staged = MII + GV, MII_pct_of_staged = 100 * MII / n_staged, GV_pct_of_staged = 100 * GV / n_staged,
+    MII_pct_of_COC = 100 * MII / COC, GV_pct_of_COC = 100 * GV / COC,
+    rule_staged = case_when(MII / n_staged >= 0.7 ~ "MII", GV / n_staged >= 0.7 ~ "GV", TRUE ~ "neither"),
+    rule_all_COC = case_when(MII / COC >= 0.7 ~ "MII", GV / COC >= 0.7 ~ "GV", TRUE ~ "neither"))
+write.csv(stage_chk %>% select(SampleID, Disease, Stage, COC, MII, GV, MII_pct_of_staged, GV_pct_of_staged,
+                               MII_pct_of_COC, GV_pct_of_COC, rule_staged, rule_all_COC),
+          "./Tables/stage_classification_check.csv", row.names = FALSE)
+knitr::kable(table(Assigned = stage_chk$Stage, `Rule: >=70% of GV + MII oocytes` = stage_chk$rule_staged))
+knitr::kable(table(Assigned = stage_chk$Stage, `Rule: >=70% of all retrieved COCs` = stage_chk$rule_all_COC))
+cat("Assigned group differs from the GV + MII rule in", sum(as.character(stage_chk$Stage) != stage_chk$rule_staged), "women;",
+    "exactly 70% in", sum(round(pmax(stage_chk$MII_pct_of_staged, stage_chk$GV_pct_of_staged), 6) == 70), "women\n")
+```
+
+### 2.3 Minimum detectable effect
+
+Instead of a post hoc power calculation, the smallest standardized effect (in residual standard deviations) that could be detected with 80% power at a two-sided alpha of 0.05, given the group sizes (ignoring covariates).
+
+```{r mde}
+n_cell <- as.vector(table(clin$Disease, clin$Stage)); N <- sum(n_cell); df_res <- N - 5
+mde <- function(var_factor, alpha = 0.05, power = 0.80) {
+    tcrit <- qt(1 - alpha / 2, df_res)
+    pw <- function(ncp) 1 - pt(tcrit, df_res, ncp) + pt(-tcrit, df_res, ncp)
+    uniroot(function(x) pw(x) - power, c(0.1, 10))$root * sqrt(var_factor)
+}
+mde_tbl <- tibble(Term = c("Disease or maturation main effect", "Disease x maturation interaction"),
+                  `Minimum detectable effect (SD)` = c(mde(sum(1 / n_cell) / 4), mde(sum(1 / n_cell))))
+write.csv(mde_tbl, "./Tables/minimum_detectable_effect.csv", row.names = FALSE)
+knitr::kable(mde_tbl, digits = 2, caption = paste0("Group sizes: ", paste(n_cell, collapse = " / ")))
+```
+
+## 3. Quality control
+
+### 3.1 Agreement between duplicate wells
+
+How far apart are the two wells of each assay? Large gaps point to pipetting or plate problems.
+
+```{r qc-replicates, fig.width = 8, fig.height = 5}
+qc_gap <- bind_rows(lapply(assay_order, function(a) {
+    g <- abs(raw[[paste0(a, "_ct1")]] - raw[[paste0(a, "_ct2")]])
+    tibble(Assay = a, pairs = sum(!is.na(g)), gap_over_1.0 = sum(g > 1, na.rm = TRUE),
+           gap_over_1.5 = sum(g > 1.5, na.rm = TRUE), max_gap = max(g, na.rm = TRUE))
+}))
+knitr::kable(qc_gap, digits = 2)
+write.csv(qc_gap, "./Tables/QC_replicate_gaps.csv", row.names = FALSE)
+
+gap_all <- unlist(lapply(assay_order, function(a)
+    abs(raw[[paste0(a, "_ct1")]] - raw[[paste0(a, "_ct2")]])))
+ggplot(data.frame(gap = gap_all[!is.na(gap_all)]), aes(gap)) +
+    geom_histogram(binwidth = 0.1, fill = "steelblue", colour = "white") +
+    labs(x = "|Ct replicate 1 - Ct replicate 2|", y = "Number of assay pairs",
+         title = "Replicate agreement") + theme_minimal()
+ggsave("./Plots/QC/replicate_gap_histogram.png", width = 8, height = 5, dpi = 300, bg = "white")
+```
+
+### 3.2 Stability of the reference genes
+
+A reference gene should not differ between groups. Differences here mean that normalizing to it can create or hide group effects.
+
+```{r qc-reference-genes, fig.width = 10, fig.height = 6}
+ref_by_group <- bind_rows(
+    data %>% filter(Tissue == "Cumulus") %>% group_by(Tissue, Disease, Stage) %>%
+        summarise(Reference = "18S", n = n(), mean_Ct = mean(S18), SD_Ct = sd(S18), .groups = "drop"),
+    data %>% group_by(Tissue, Disease, Stage) %>%
+        summarise(Reference = "SNORD43", n = n(), mean_Ct = mean(SNORD43), SD_Ct = sd(SNORD43), .groups = "drop"))
+knitr::kable(ref_by_group, digits = 2)
+write.csv(ref_by_group, "./Tables/reference_gene_Ct_by_group.csv", row.names = FALSE)
+
+data %>% mutate(Disease = ifelse(Disease == "Pcos", "PCOS", "MF")) %>%
+    select(Tissue, Disease, Stage, `18S` = S18, SNORD43) %>%
+    pivot_longer(c(`18S`, SNORD43), names_to = "Reference", values_to = "Ct") %>%
+    filter(!is.na(Ct), !(Reference == "18S" & Tissue != "Cumulus")) %>%
+    ggplot(aes(Disease, Ct, colour = Stage)) +
+    geom_point(position = position_jitterdodge(jitter.width = 0.3, dodge.width = 0.6), alpha = 0.6) +
+    geom_boxplot(alpha = 0.3, width = 0.5, outlier.shape = NA) +
+    facet_grid(Reference ~ Tissue, scales = "free_y") + theme_minimal() +
+    labs(y = "Reference-gene Ct", x = "", title = "Reference-gene Ct by group")
+ggsave("./Plots/QC/reference_gene_Ct.png", width = 10, height = 6, dpi = 300, bg = "white")
+```
+
+## 4. ANCOVA normalization and models
+
+### 4.1 Long format, coding and model specifications
+
+Builds one table with a row per sample and target, with `y = -Ct`, the reference Ct, the conventional dCt value, the centred disease and stage codes and the standardized covariates (age, BMI, E2, LH, progesterone), and defines the three models.
+
+```{r long-format}
+targets <- tibble(
+    Target    = c("FN1", "VCAM1", "EGFR", "PPARGC1A", "miR.1.3p", "miR.181a.5p", "miR.133b", "miR128.3p"),
+    Biomarker = c("FN1", "VCAM1", "EGFR", "PPARGC1A", "miR-1-3p", "miR-181a-5p", "miR-133b", "miR-128-3p"),
+    Type      = c(rep("Gene", 4), rep("miRNA", 4)),
+    Reference = c(rep("S18", 4), rep("SNORD43", 4)))
+genes <- targets$Target[targets$Type == "Gene"]
+mirs  <- targets$Target[targets$Type == "miRNA"]
+term_levels <- c("PCOS vs MF", "GV vs MII", "Interaction (PCOS x stage)")
+term_map <- c(DiseaseC = term_levels[1], StageC = term_levels[2], `DiseaseC:StageC` = term_levels[3])
+
+ct_long <- bind_rows(lapply(seq_len(nrow(targets)), function(i) {
+    data %>% transmute(SampleID, Disease, Stage, Tissue, Target = targets$Target[i],
+                       Biomarker = targets$Biomarker[i], Type = targets$Type[i],
+                       Ct = .data[[targets$Target[i]]], RefCt = .data[[targets$Reference[i]]])
+})) %>% filter(!is.na(Ct), !is.na(RefCt)) %>%
+    left_join(clin %>% select(SampleID, ends_with("_z")), by = "SampleID") %>%
+    mutate(y = -Ct,                                  # log2 scale, +1 = 2-fold higher
+           dCt_expr = -(Ct - RefCt),                 # conventional reference-gene dCt scale
+           DiseaseC = ifelse(Disease == "Pcos", 0.5, -0.5),
+           StageC   = ifelse(Stage == "GV", 0.5, -0.5))
+
+combos <- ct_long %>% distinct(Tissue, Target, Biomarker) %>%
+    arrange(factor(Tissue, c("Cumulus", "Follicular", "Serum")), match(Target, targets$Target))
+
+robust_tidy <- function(m) {
+    V  <- vcovHC(m, type = "HC3")
+    ct <- coeftest(m, vcov. = V)
+    ci <- coefci(m, vcov. = V)
+    tibble(term = rownames(ct), estimate = ct[, 1], std.error = ct[, 2], statistic = ct[, 3],
+           p.value = ct[, 4], conf.low = ci[, 1], conf.high = ci[, 2])
+}
+
+# model specifications: the primary model is "adjusted"; "hormone" is exploratory
+model_specs <- list(
+    nonadjusted = list(label = "Non-adjusted", covars = character(0)),
+    adjusted    = list(label = "Adjusted for age and BMI", covars = c("Age_z", "BMI_z")),
+    hormone     = list(label = "Exploratory: + E2, LH, progesterone", covars = c("Age_z", "BMI_z", "E2_z", "LH_z", "P4_z")))
+model_labels <- vapply(model_specs, function(x) x$label, "")
+```
+
+### 4.2 Fitting the models
+
+For each model, target and sample type this fits (a) the ANCOVA model, (b) the same model with factors for pairwise contrasts (Tukey-adjusted, robust covariance), (c) the conventional dCt model for the sensitivity analysis, and extracts the reference-gene slope. The reference-gene-adjusted expression used for the plots and the prediction models is taken from the non-adjusted model.
+
+```{r fit-models}
+models <- list(); fit_data <- list()
+coef_list <- list(); slope_list <- list(); adj_list <- list(); contr_list <- list()
+dct_list <- list(); shapiro_list <- list()
+
+for (mod in names(model_specs)) {
+    cov <- model_specs[[mod]]$covars
+    rhs <- if (length(cov)) paste("+", paste(cov, collapse = " + ")) else ""
+    f_m  <- as.formula(paste("y ~ DiseaseC * StageC + RefCtC", rhs))      # ANCOVA, centred coding
+    f_mf <- as.formula(paste("y ~ Disease * Stage + RefCtC", rhs))        # same model with factors (pairwise contrasts)
+    f_md <- as.formula(paste("dCt_expr ~ DiseaseC * StageC", rhs))        # conventional dCt (sensitivity)
+    for (i in seq_len(nrow(combos))) {
+        tis <- combos$Tissue[i]; tg <- combos$Target[i]; bm <- combos$Biomarker[i]
+        key <- paste(mod, tis, tg, sep = "|"); pk <- paste(tis, tg, sep = "|")
+        df <- ct_long %>% filter(Tissue == tis, Target == tg) %>% mutate(RefCtC = RefCt - mean(RefCt))
+        df <- as.data.frame(df)
+
+        m  <- lm(f_m,  data = df)
+        mf <- lm(f_mf, data = df)
+        models[[key]] <- m; fit_data[[pk]] <- df
+
+        ctab <- robust_tidy(m) %>% mutate(Model = mod, Tissue = tis, Biomarker = bm, n = nrow(df),
+                                          adj.r.squared = summary(m)$adj.r.squared,
+                                          p.value.OLS = summary(m)$coefficients[, 4], .before = 1)
+        coef_list[[key]] <- ctab
+        gam <- unname(coef(m)["RefCtC"])
+        sl  <- ctab %>% filter(term == "RefCtC")
+        slope_list[[key]] <- tibble(Model = mod, Tissue = tis, Biomarker = bm, Reference = targets$Reference[match(tg, targets$Target)],
+                                    RefSlope = -sl$estimate, RefSlope_low = -sl$conf.high, RefSlope_high = -sl$conf.low,
+                                    note = "change in target Ct per 1 Ct of reference; 1 = dCt, 0 = reference uninformative")
+        # reference-gene-adjusted expression (for plots, PCA and prediction models) comes from the non-adjusted model
+        if (mod == "nonadjusted") adj_list[[pk]] <- df %>% mutate(adj_expr = y - gam * RefCtC)
+
+        em <- emmeans(mf, revpairwise ~ Stage + Disease, vcov. = vcovHC(mf, type = "HC3"))
+        cc <- summary(em$contrasts, infer = c(TRUE, TRUE))
+        contr_list[[key]] <- as_tibble(cc) %>% mutate(Model = mod, Tissue = tis, Biomarker = bm, fold_change = 2^estimate, .before = 1)
+
+        md <- lm(f_md, data = df)
+        dct_list[[key]] <- robust_tidy(md) %>% mutate(Model = mod, Tissue = tis, Biomarker = bm, n = nrow(df), .before = 1)
+
+        shapiro_list[[key]] <- tibble(Model = mod, Tissue = tis, Biomarker = bm,
+                                      Shapiro_ANCOVA_residuals_P = shapiro.test(resid(m))$p.value)
+    }
+}
+```
+
+### 4.3 Coefficient tables with FDR
+
+```{r fdr-tables}
+# FDR over the 3 model terms x all targets within each model and sample type (intercept, covariates and reference-gene terms excluded)
+fdr_within_tissue <- function(tab) {
+    tab$FDR <- NA_real_
+    for (mod in unique(tab$Model)) for (tis in unique(tab$Tissue)) {
+        idx <- which(tab$Model == mod & tab$Tissue == tis & tab$term %in% names(term_map))
+        tab$FDR[idx] <- p.adjust(tab$p.value[idx], method = "BH")
+    }
+    tab$Term <- unname(term_map[tab$term])
+    tab
+}
+coef_all <- fdr_within_tissue(bind_rows(coef_list)) %>%
+    mutate(fold_change = ifelse(term %in% names(term_map), 2^estimate, NA_real_),
+           Term = factor(Term, levels = term_levels))
+dct_all   <- fdr_within_tissue(bind_rows(dct_list))
+slope_all <- bind_rows(slope_list)
+contr_all <- bind_rows(contr_list)
+adj_long  <- bind_rows(adj_list)
+shapiro_resid <- bind_rows(shapiro_list)
+main_terms_all <- coef_all %>% filter(term %in% names(term_map))
+
+# objects of the primary model, used by the report and by the figure functions below
+coef_tbl   <- coef_all
+main_terms <- main_terms_all %>% filter(Model == primary_model)
+contr_tbl  <- contr_all %>% filter(Model == primary_model)
+slope_tbl  <- slope_all %>% filter(Model == primary_model)
+dct_tbl    <- dct_all %>% filter(Model == primary_model)
+```
+
+### 4.4 Concordance with dCt, model comparison, normality checks and exported tables
+
+Combines the ANCOVA and dCt results within each model (the *supported in both* flag), compares the non-adjusted and adjusted models side by side, tests normality of the residuals and of each group, and writes all tables to `Tables/` (all tables contain a `Model` column).
+
+```{r concordance-export}
+# Concordance with the conventional dCt method within each model (decision rule: supported only if both agree)
+concord_all <- main_terms_all %>%
+    select(Model, Tissue, Biomarker, term, Term, est_ANCOVA = estimate, p_ANCOVA = p.value, FDR_ANCOVA = FDR) %>%
+    left_join(dct_all %>% select(Model, Tissue, Biomarker, term, est_dCt = estimate, p_dCt = p.value, FDR_dCt = FDR),
+              by = c("Model", "Tissue", "Biomarker", "term")) %>%
+    mutate(Supported_in_both = FDR_ANCOVA < 0.05 & FDR_dCt < 0.05 & sign(est_ANCOVA) == sign(est_dCt))
+concord <- concord_all %>% filter(Model == primary_model)
+
+# Side-by-side comparison of the non-adjusted, adjusted and exploratory models
+model_comparison <- concord_all %>%
+    select(Tissue, Biomarker, Term, Model, est_ANCOVA, FDR_ANCOVA, FDR_dCt, Supported_in_both) %>%
+    pivot_wider(names_from = Model, values_from = c(est_ANCOVA, FDR_ANCOVA, FDR_dCt, Supported_in_both), names_glue = "{.value}_{Model}") %>%
+    mutate(Robust_adjusted_and_nonadjusted = Supported_in_both_nonadjusted & Supported_in_both_adjusted)
+
+# Group-level normality on adjusted values (as in the original report)
+shapiro_groups <- adj_long %>%
+    group_by(Tissue, Biomarker, Disease, Stage) %>%
+    summarise(n = n(), pvalue = shapiro.test(adj_expr)$p.value, .groups = "drop") %>%
+    mutate(is_normal = pvalue >= 0.05)
+
+write.csv(coef_all,      "./Tables/ancova_model_coefficients.csv", row.names = FALSE)
+write.csv(slope_all,     "./Tables/ancova_reference_slopes.csv",   row.names = FALSE)
+write.csv(contr_all,     "./Tables/ancova_pairwise_contrasts.csv", row.names = FALSE)
+write.csv(concord_all,   "./Tables/concordance_ANCOVA_vs_dCt.csv", row.names = FALSE)
+write.csv(model_comparison, "./Tables/model_comparison_adjusted_vs_nonadjusted.csv", row.names = FALSE)
+write.csv(shapiro_groups, "./Tables/shapiro_group_adjusted_expression.csv", row.names = FALSE)
+write.csv(shapiro_resid, "./Tables/shapiro_ancova_residuals.csv",  row.names = FALSE)
+write.csv(adj_long %>% select(SampleID, Tissue, Disease, Stage, Biomarker, Ct, RefCt, dCt_expr, adj_expr),
+          "./Tables/ancova_adjusted_expression_long.csv", row.names = FALSE)
+
+# wide reference-gene-adjusted expression per sample and sample type, with clinical data (for PCA / prediction models)
+adj_wide <- adj_long %>% select(SampleID, Tissue, Disease, Stage, Target, adj_expr) %>%
+    pivot_wider(names_from = Target, values_from = adj_expr) %>%
+    left_join(clin %>% select(SampleID, Age, BMI, AMH, E2, LH, P4), by = "SampleID")
+```
+
+### 4.5 Main results
+
+Effects with FDR < 0.05 in the primary (adjusted) ANCOVA analysis, those supported by both normalization methods, and the comparison with the non-adjusted model. Estimates are log2 differences; `fold_change` = 2^estimate.
+
+```{r main-results}
+sig_tbl <- main_terms %>% filter(FDR < 0.05) %>%
+    select(Tissue, Biomarker, Term, estimate, conf.low, conf.high, fold_change, p.value, FDR)
+knitr::kable(sig_tbl, digits = 3, caption = paste0("ANCOVA effects with FDR < 0.05 (", model_labels[[primary_model]], ")"))
+
+knitr::kable(concord %>% filter(FDR_ANCOVA < 0.05 | FDR_dCt < 0.05) %>%
+                 select(Tissue, Biomarker, Term, est_ANCOVA, FDR_ANCOVA, est_dCt, FDR_dCt, Supported_in_both),
+             digits = 3, caption = "Comparison with the conventional dCt method (same model)")
+
+knitr::kable(model_comparison %>%
+                 filter(if_any(starts_with("FDR_ANCOVA_"), ~ .x < 0.05)) %>%
+                 select(Tissue, Biomarker, Term, est_ANCOVA_nonadjusted, FDR_ANCOVA_nonadjusted, est_ANCOVA_adjusted, FDR_ANCOVA_adjusted,
+                        FDR_ANCOVA_hormone, Supported_in_both_nonadjusted, Supported_in_both_adjusted, Robust_adjusted_and_nonadjusted),
+             digits = 3, caption = "Non-adjusted vs adjusted (age, BMI) vs exploratory hormone-adjusted models")
+
+knitr::kable(slope_tbl %>% select(Tissue, Biomarker, Reference, RefSlope, RefSlope_low, RefSlope_high),
+             digits = 2, caption = "Estimated reference-gene slope (1 = dCt, 0 = reference uninformative)")
+```
+
+## 5. Radar charts of the coefficients
+
+Each radar compares the three model coefficients (log2 units) across targets. The dashed ring marks 0. One version has the model terms on the spokes, the other has the targets on the spokes.
+
+```{r radar-function}
+radar_plot <- function(mat, spoke_labels, cols, legend_labels, main = "", n_rings = 4) {
+    n_sp <- ncol(mat)
+    lo <- min(0, mat, na.rm = TRUE); hi <- max(0, mat, na.rm = TRUE)
+    pad <- 0.08 * (hi - lo); lo <- lo - pad; hi <- hi + pad
+    rad <- function(v) (v - lo) / (hi - lo)
+    ang <- pi / 2 - 2 * pi * (seq_len(n_sp) - 1) / n_sp
+    par(mar = c(1, 1, 3, 1))
+    plot(NA, xlim = c(-1.7, 1.7), ylim = c(-1.35, 1.35), asp = 1, axes = FALSE, xlab = "", ylab = "", main = main)
+    th <- seq(0, 2 * pi, length.out = 200)
+    rv <- pretty(c(lo, hi), n = n_rings); rv <- rv[rv >= lo & rv <= hi]
+    for (v in rv) lines(rad(v) * cos(th), rad(v) * sin(th), col = ifelse(v == 0, "grey40", "grey85"), lty = ifelse(v == 0, 2, 1))
+    segments(0, 0, cos(ang), sin(ang), col = "grey80")
+    text(0.02, rad(rv), labels = format(rv), cex = 0.7, col = "grey40", pos = 4)
+    text(1.22 * cos(ang), 1.22 * sin(ang), labels = spoke_labels, cex = 0.95, font = 2)
+    for (s in seq_len(nrow(mat))) {
+        r <- rad(mat[s, ]); x <- r * cos(ang); y <- r * sin(ang)
+        polygon(x, y, col = adjustcolor(cols[s], 0.25), border = cols[s], lwd = 2)
+        points(x, y, pch = 16, col = cols[s])
+    }
+    legend("topright", legend = legend_labels, col = cols, lwd = 3, bty = "n", cex = 0.9)
+    mtext("Coefficient (log2 units); dashed ring = 0", side = 1, line = -0.5, cex = 0.8)
+}
+term_short <- c("PCOS vs MF", "GV vs MII", "Interaction\n(PCOS x stage)")
+radar_cols <- brewer.pal(4, "Set2")
+```
+
+```{r radar-plots, fig.width = 6, fig.height = 6, out.width = "60%"}
+radar_figs <- function(mod, show) {
+    fig_mod <<- mod; fig_show <<- show
+    main_terms <- main_terms_all %>% filter(Model == mod)
+    contr_tbl  <- contr_all %>% filter(Model == mod)
+    make_radars <- function(tis, bms, label) {
+        tb <- main_terms %>% filter(Tissue == tis, Biomarker %in% bms)
+        mat <- tb %>% select(Biomarker, Term, estimate) %>% pivot_wider(names_from = Term, values_from = estimate) %>%
+            arrange(match(Biomarker, bms)) %>% column_to_rownames("Biomarker") %>% as.matrix()
+        plot_both(P(sprintf("./Plots/Linear Regression/%s_radar_by_term.png", label)), 1800, 1800, 220,
+                 radar_plot(mat[, term_levels, drop = FALSE], term_short, radar_cols, rownames(mat), paste(label, ": coefficients")))
+        plot_both(P(sprintf("./Plots/Linear Regression/%s_radar_by_biomarker.png", label)), 1800, 1800, 220,
+                 radar_plot(t(mat[, term_levels, drop = FALSE]), rownames(mat), radar_cols[1:3], term_short, paste(label, ": coefficients")))
+    }
+    make_radars("Cumulus", targets$Biomarker[targets$Type == "Gene"], "genes_Cumulus")
+    for (tis in c("Cumulus", "Follicular", "Serum"))
+        make_radars(tis, targets$Biomarker[targets$Type == "miRNA"], paste0("miRNA_", tis))
+}
+for (mod in unique(c(primary_model, "nonadjusted", "adjusted"))) radar_figs(mod, show = (mod == primary_model))   # non-primary figures are saved, not displayed
+```
+
+## 6. Heatmaps of FDR and standard errors
+
+-log10(FDR) per target and model term (cells with FDR > 0.05 are marked NS) and the robust standard errors of the coefficients.
+
+```{r heatmaps, fig.width = 8, fig.height = 4.5}
+heatmap_figs <- function(mod, show) {
+    fig_mod <<- mod; fig_show <<- show
+    main_terms <- main_terms_all %>% filter(Model == mod)
+    contr_tbl  <- contr_all %>% filter(Model == mod)
+    heat_plot <- function(tb, tis, bms, value = c("fdr", "se"), file) {
+        value <- match.arg(value)
+        d <- tb %>% filter(Tissue == tis, Biomarker %in% bms) %>%
+            mutate(Biomarker = factor(Biomarker, levels = rev(bms)),
+                   fill = if (value == "fdr") -log10(FDR) else std.error,
+                   lab  = if (value == "fdr") ifelse(FDR > 0.05, "NS", formatC(FDR, format = "e", digits = 1)) else formatC(std.error, format = "f", digits = 2))
+        p <- ggplot(d, aes(Term, Biomarker, fill = fill)) + geom_tile(colour = "grey70") +
+            geom_text(aes(label = lab), size = 3.5) +
+            scale_x_discrete(labels = term_short, position = "top") + theme_minimal() +
+            labs(x = "", y = "", title = paste(ifelse(value == "fdr", "-log10(FDR)", "Standard error (HC3)"), "-", tis)) +
+            theme(axis.text = element_text(face = "bold", colour = "black"), panel.grid = element_blank())
+        p <- if (value == "fdr") p + scale_fill_gradient2(low = "orange", mid = "white", high = "red", midpoint = -log10(0.05), name = "-log10(FDR)")
+             else p + scale_fill_gradient2(low = "orange", mid = "white", high = "red", midpoint = median(d$fill), name = "SE")
+        ggsave(P(file), p, width = 8, height = 4.5, dpi = 300, bg = "white")
+        if (fig_show) print(p); invisible(p)
+    }
+    heat_plot(main_terms, "Cumulus", targets$Biomarker[targets$Type == "Gene"], "fdr", "./Plots/Linear Regression/genes_fdr_heatmap.png")
+    heat_plot(main_terms, "Cumulus", targets$Biomarker[targets$Type == "Gene"], "se",  "./Plots/Linear Regression/genes_se_heatmap.png")
+    for (tis in c("Cumulus", "Follicular", "Serum")) {
+        mir_bm <- targets$Biomarker[targets$Type == "miRNA"]
+        heat_plot(main_terms, tis, mir_bm, "fdr", sprintf("./Plots/Linear Regression/miRNA_%s_fdr_heatmap.png", tis))
+        heat_plot(main_terms, tis, mir_bm, "se",  sprintf("./Plots/Linear Regression/miRNA_%s_se_heatmap.png", tis))
+    }
+}
+for (mod in unique(c(primary_model, "nonadjusted", "adjusted"))) heatmap_figs(mod, show = (mod == primary_model))   # non-primary figures are saved, not displayed
+```
+
+An interactive version (as in the original HTML report) can be produced in an interactive R session:
+
+```{r heatmaps-interactive, eval = FALSE}
+gm <- main_terms %>% filter(Tissue == "Cumulus", Biomarker %in% targets$Biomarker[targets$Type == "Gene"]) %>%
+    select(Biomarker, Term, FDR) %>% pivot_wider(names_from = Term, values_from = FDR) %>% column_to_rownames("Biomarker") %>% as.matrix()
+heatmaply(-log10(gm), dendrogram = "none", grid_color = "grey",
+                cellnote = ifelse(gm > 0.05, "NS", ""), key.title = "-Log10 (FDR)",
+                scale_fill_gradient_fun = scale_fill_gradient2(low = "orange", mid = "white", high = "red", midpoint = -log10(0.05)))
+```
+
+## 7. Forest plot of all effects
+
+All ANCOVA effects with 95% confidence intervals (robust). Red = FDR < 0.05.
+
+```{r forest-plot, fig.width = 12, fig.height = 8}
+forest_fig <- function(mod, show) {
+    fig_mod <<- mod; fig_show <<- show
+    main_terms <- main_terms_all %>% filter(Model == mod)
+    contr_tbl  <- contr_all %>% filter(Model == mod)
+    pf <- main_terms %>% mutate(Biomarker = factor(Biomarker, levels = rev(targets$Biomarker)),
+                          sig = ifelse(FDR < 0.05, "FDR < 0.05", "n.s.")) %>%
+        ggplot(aes(estimate, Biomarker, colour = sig)) +
+        geom_vline(xintercept = 0, linetype = 2, colour = "grey40") +
+        geom_pointrange(aes(xmin = conf.low, xmax = conf.high), size = 0.4) +
+        scale_colour_manual(values = c("FDR < 0.05" = "red3", "n.s." = "grey30"), name = "") +
+        facet_grid(Tissue ~ Term, scales = "free_y", space = "free_y") + theme_minimal() +
+        labs(x = "log2 difference (ANCOVA, 95% CI, HC3)", y = "", title = model_labels[[mod]])
+    if (fig_show) print(pf)
+    ggsave(P("./Plots/Linear Regression/ancova_forest_plot.png"), pf, width = 12, height = 8, dpi = 300, bg = "white")
+}
+for (mod in unique(c(primary_model, "nonadjusted", "adjusted"))) forest_fig(mod, show = (mod == primary_model))   # non-primary figures are saved, not displayed
+```
+
+## 8. Box plots of ANCOVA-adjusted expression
+
+Expression after removing the fitted reference-gene correction (log2 scale). Brackets with asterisks show the significant Tukey-adjusted post-hoc comparisons. Genes were measured in cumulus cells only; miRNAs in all three sample types.
+
+```{r boxplots, fig.width = 12, fig.height = 7}
+box_figs <- function(mod, show) {
+    fig_mod <<- mod; fig_show <<- show
+    main_terms <- main_terms_all %>% filter(Model == mod)
+    contr_tbl  <- contr_all %>% filter(Model == mod)
+    box_theme <- theme_minimal() + theme(
+        axis.title.y = element_text(size = 12, face = "bold", colour = "black"),
+        axis.text.x  = element_text(size = 10, face = "bold", colour = "black"),
+        axis.text.y  = element_text(size = 10, face = "bold", colour = "black"),
+        strip.text.x = element_text(size = 10, face = "bold", colour = "black"),
+        legend.title = element_text(size = 12, face = "bold", colour = "black"),
+        legend.text  = element_text(size = 10, face = "bold", colour = "black"))
+    box_data <- adj_long %>%
+        mutate(Disease = ifelse(Disease == "Pcos", "PCOS", "MF"))
+    box_fun <- function(d) {
+        tis <- unique(d$Tissue)
+        # Post-hoc comparisons shown as brackets: the four predefined contrasts from the ANCOVA
+        # pairwise tests (Tukey-adjusted, robust covariance). Box positions: MF = 1, PCOS = 2;
+        # MII at -0.175 and GV at +0.175 from each (dodge width 0.7).
+        posthoc_map <- tibble(
+            contrast = c("GV MF - MII MF", "GV Pcos - MII Pcos", "GV Pcos - GV MF", "MII Pcos - MII MF"),
+            label    = c("GV vs MII in MF", "GV vs MII in PCOS", "PCOS vs MF at GV", "PCOS vs MF at MII"),
+            x1 = c(0.825, 1.825, 1.175, 0.825), x2 = c(1.175, 2.175, 2.175, 1.825), level = c(1, 1, 2, 3))
+        rng <- d %>% group_by(Biomarker) %>%
+            summarise(ymax = max(adj_expr), span = max(adj_expr) - min(adj_expr), .groups = "drop")
+        ann <- contr_tbl %>% filter(Tissue %in% tis) %>% inner_join(posthoc_map, by = "contrast") %>%
+            inner_join(rng, by = "Biomarker") %>%
+            mutate(stars = as.character(cut(p.value, c(-Inf, 1e-4, 1e-3, 1e-2, 5e-2, Inf),
+                                            labels = c("****", "***", "**", "*", "ns"), right = FALSE))) %>%
+            filter(stars != "ns") %>%                                   # draw significant comparisons only
+            group_by(Biomarker) %>% mutate(rank = dense_rank(level)) %>% ungroup() %>%
+            mutate(y = ymax + (0.06 + 0.10 * (rank - 1)) * span, tick = 0.025 * span)
+        p <- ggplot(d, aes(x = Disease, y = adj_expr)) +
+            geom_point(aes(colour = Stage), alpha = 0.5, size = 2.5,
+                       position = position_jitterdodge(jitter.width = 0.2, dodge.width = 0.7), show.legend = c(TRUE, FALSE)) +
+            geom_boxplot(aes(colour = Stage), alpha = 0.5, width = 0.3, position = position_dodge(width = 0.7)) +
+            labs(x = "", y = "ANCOVA-adjusted log2 expression",
+                 caption = paste0(paste0("Brackets: Tukey-adjusted post-hoc comparisons from the ANCOVA models (", model_labels[[mod]], "; robust covariance).\n"),
+                                  "* P < 0.05, ** P < 0.01, *** P < 0.001, **** P < 0.0001. Only significant comparisons are shown.")) +
+            box_theme + theme(plot.caption = element_text(hjust = 0, size = 9)) + facet_wrap(~Biomarker, scales = "free_y")
+        if (nrow(ann) > 0) {
+            p <- p +
+                geom_segment(data = ann, aes(x = x1, xend = x2, y = y, yend = y), inherit.aes = FALSE) +
+                geom_segment(data = ann, aes(x = x1, xend = x1, y = y, yend = y - tick), inherit.aes = FALSE) +
+                geom_segment(data = ann, aes(x = x2, xend = x2, y = y, yend = y - tick), inherit.aes = FALSE) +
+                geom_text(data = ann, aes(x = (x1 + x2) / 2, y = y, label = stars), vjust = 0.15, size = 5, inherit.aes = FALSE) +
+                geom_blank(data = ann %>% mutate(ytop = y + 0.12 * span), aes(x = 1, y = ytop), inherit.aes = FALSE)
+        }
+        p
+    }
+    # table of the post-hoc values shown on the plots
+    write.csv(contr_all %>% filter(contrast %in% c("GV MF - MII MF", "GV Pcos - MII Pcos", "GV Pcos - GV MF", "MII Pcos - MII MF")),
+              "./Tables/tukey_posthoc_boxplot_comparisons.csv", row.names = FALSE)   # all models, with a Model column
+    pg <- box_fun(box_data %>% filter(Type == "Gene"))
+    if (fig_show) print(pg)
+    ggsave(P("./Plots/Box Plots/genes_boxplot.png"), pg, width = 12, height = 7, dpi = 300, bg = "white")
+    for (tis in c("Cumulus", "Follicular", "Serum")) {
+        p <- box_fun(box_data %>% filter(Type == "miRNA", Tissue == tis))
+        if (fig_show) print(p)
+        ggsave(P(sprintf("./Plots/Box Plots/miRNA_boxplot_%s.png", tis)), p, width = 12, height = 7, dpi = 300, bg = "white")
+    }
+}
+for (mod in unique(c(primary_model, "nonadjusted", "adjusted"))) box_figs(mod, show = (mod == primary_model))   # non-primary figures are saved, not displayed
+```
+
+## 9. Principal component analysis
+
+PCA of the four ANCOVA-adjusted miRNAs (centred and scaled). This is descriptive only: each woman appears in three rows (one per sample type), so it is not a test of tissue, disease or stage effects.
+
+```{r pca, fig.width = 10, fig.height = 6}
+pca_in  <- adj_wide %>% arrange(Tissue, SampleID)
+mir_pca <- prcomp(pca_in[, mirs], center = TRUE, scale. = TRUE)
+pv <- 100 * mir_pca$sdev^2 / sum(mir_pca$sdev^2)
+scores <- cbind(as.data.frame(mir_pca$x[, 1:2]), pca_in[, c("Disease", "Stage", "Tissue")]) %>%
+    mutate(Disease = factor(Disease, levels = c("MF", "Pcos"), labels = c("MF", "PCOS")))
+pca_theme <- (if (has_hrbr) hrbrthemes::theme_ipsum() else theme_minimal()) +
+    theme(axis.title = element_text(size = 12, colour = "black", face = "bold"),
+          axis.text  = element_text(size = 10, colour = "black", face = "bold"),
+          legend.title = element_text(size = 12, colour = "black", face = "bold"),
+          legend.text  = element_text(size = 10, colour = "black", face = "bold"))
+ggplot(scores) +
+    stat_ellipse(geom = "polygon", alpha = 0.1, colour = NA, aes(x = PC1, y = PC2, fill = Tissue)) +
+    geom_point(aes(x = PC1, y = PC2, colour = Disease, shape = Stage), size = 2.5, alpha = 0.75) +
+    labs(x = sprintf("PC1 (%.2f%%)", pv[1]), y = sprintf("PC2 (%.2f%%)", pv[2])) + pca_theme
+ggsave("./Plots/PCA/IndividualsPCA_Tissue_Disease_Stage.png", width = 10, height = 6, dpi = 300, bg = "white")
+
+for (v in c("Tissue", "Disease", "Stage")) {
+    grp <- factor(pca_in[[v]])
+    p <- fviz_pca_ind(mir_pca, geom.ind = "point", col.ind = grp, addEllipses = TRUE, legend.title = v, title = "") +
+        theme(axis.title = element_text(size = 12, face = "bold"), axis.text = element_text(size = 10, face = "bold"))
+    print(p)
+    ggsave(sprintf("./Plots/PCA/IndividualsPCA_%sEffect.png", v), p, width = 10, height = 6, dpi = 300, bg = "white")
+}
+scree <- data.frame(pc = paste0("PC", seq_along(pv)), explained_var = pv, group = 1,
+                    label = paste(format(pv, digits = 3), "%"))
+ggplot(scree) +
+    geom_bar(aes(x = pc, y = explained_var), fill = "lightgreen", colour = "forestgreen", stat = "identity", alpha = 0.5, width = 0.5) +
+    geom_line(aes(x = pc, y = explained_var, group = group)) + geom_point(aes(x = pc, y = explained_var), size = 3, pch = 17, alpha = 0.6) +
+    geom_text(aes(x = pc, y = explained_var + 2, label = label)) +
+    labs(x = "Principal component", y = "Percentage of variance explained", title = "Variance explained by each PC") +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.1))) + pca_theme +
+    theme(plot.title = element_text(face = "bold", hjust = 0.5), panel.grid.major.x = element_blank())
+ggsave("./Plots/PCA/ScreePlot.png", width = 10, height = 6, dpi = 300, bg = "white")
+```
+
+## 10. Logistic regression and ROC curves
+
+One model per sample type (71 women), not a pooled model: the four adjusted miRNAs (and age, which is available for every woman in the current data file) predict PCOS vs MF, or GV vs MII. Predictors are standardized, so odds ratios are per 1 SD. AUCs are reported as apparent, bootstrap optimism-corrected and cross-validated; use the corrected values.
+
+### 10.1 Helper functions
+
+```{r logistic-functions}
+fit_logit <- function(formula, data) {
+    if (has_logistf) {
+        f <- suppressWarnings(logistf::logistf(formula, data = data)); list(type = "Firth", fit = f, coef = f$coefficients)
+    } else {
+        f <- suppressWarnings(glm(formula, data = data, family = binomial)); list(type = "glm", fit = f, coef = coef(f))
+    }
+}
+pred_logit <- function(obj, formula, newdata) {
+    X <- model.matrix(delete.response(terms(formula)), newdata)
+    as.numeric(plogis(X %*% obj$coef[colnames(X)]))
+}
+auc_boot <- function(formula, data, B = 500) {
+    y <- data$y; p0 <- pred_logit(fit_logit(formula, data), formula, data)
+    app <- as.numeric(auc(roc(y, p0, quiet = TRUE, direction = "<")))
+    opt <- replicate(B, {
+        d <- data[sample(nrow(data), replace = TRUE), ]
+        if (length(unique(d$y)) < 2) return(NA_real_)
+        fb <- fit_logit(formula, d)
+        as.numeric(auc(roc(d$y, pred_logit(fb, formula, d), quiet = TRUE, direction = "<"))) -
+            as.numeric(auc(roc(y, pred_logit(fb, formula, data), quiet = TRUE, direction = "<")))
+    })
+    c(apparent = app, corrected = app - mean(opt, na.rm = TRUE))
+}
+auc_cv <- function(formula, data, folds = 5, reps = 20) {
+    mean(replicate(reps, {
+        fold <- integer(nrow(data))
+        for (cl in 0:1) { i <- which(data$y == cl); fold[i] <- sample(rep_len(seq_len(folds), length(i))) }
+        pr <- numeric(nrow(data))
+        for (k in seq_len(folds)) {
+            tr <- data[fold != k, ]; te <- data[fold == k, ]
+            pr[fold == k] <- pred_logit(fit_logit(formula, tr), formula, te)
+        }
+        as.numeric(auc(roc(data$y, pr, quiet = TRUE, direction = "<")))
+    }))
+}
+```
+
+### 10.2 Fitting the models
+
+```{r logistic-fit}
+outcomes <- list(Disease = function(d) as.integer(d$Disease == "Pcos"),      # event = PCOS
+                 Stage   = function(d) as.integer(d$Stage == "GV"))           # event = GV
+sets <- list(`Age not included` = mirs)
+if (use_age) sets[["Age included"]] <- c(mirs, "Age")
+tissues <- c("Cumulus", "Follicular", "Serum")
+or_label <- c(miR.1.3p = "miR-1-3p", miR.181a.5p = "miR-181a-5p", miR.133b = "miR-133b", miR128.3p = "miR-128-3p", Age = "Age")
+roc_cols <- c(Cumulus = "#377eb8", Follicular = "#4daf4a", Serum = "#e41a1c")
+
+logit_res <- list(); auc_res <- list(); roc_store <- list()
+for (oc in names(outcomes)) for (st in names(sets)) for (tis in tissues) {
+    d <- adj_wide %>% filter(Tissue == tis) %>% as.data.frame()
+    d$y <- outcomes[[oc]](d)
+    d[, sets[[st]]] <- scale(d[, sets[[st]]])
+    fml <- as.formula(paste("y ~", paste(sets[[st]], collapse = " + ")))
+    obj <- fit_logit(fml, d)
+    if (obj$type == "Firth") {
+        f <- obj$fit
+        tab <- tibble(term = names(f$coefficients), estimate = f$coefficients, conf.low = f$ci.lower, conf.high = f$ci.upper, p.value = f$prob)
+    } else {
+        s <- summary(obj$fit)$coefficients; ci <- suppressMessages(confint.default(obj$fit))
+        tab <- tibble(term = rownames(s), estimate = s[, 1], conf.low = ci[, 1], conf.high = ci[, 2], p.value = s[, 4])
+    }
+    tab <- tab %>% filter(term != "(Intercept)") %>%
+        mutate(`Odds Ratio (per 1 SD)` = exp(estimate), `Lower Bound` = exp(conf.low), `Upper Bound` = exp(conf.high),
+               FDR = p.adjust(p.value, "BH"), Biomarker = or_label[term], Outcome = oc, Predictors = st,
+               Tissue = tis, Method = obj$type, n = nrow(d), events = sum(d$y), .before = 1)
+    logit_res[[paste(oc, st, tis)]] <- tab
+    pr <- pred_logit(obj, fml, d)
+    rc <- roc(d$y, pr, quiet = TRUE, direction = "<", ci = TRUE)
+    ab <- auc_boot(fml, d); cv <- auc_cv(fml, d)
+    auc_res[[paste(oc, st, tis)]] <- tibble(Outcome = oc, Predictors = st, Tissue = tis, n = nrow(d), events = sum(d$y),
+        AUC_apparent = ab[["apparent"]], AUC_CI_low = rc$ci[1], AUC_CI_high = rc$ci[3],
+        AUC_optimism_corrected = ab[["corrected"]], AUC_5fold_CV = cv, Method = obj$type)
+    roc_store[[paste(oc, st, tis)]] <- rc
+}
+logit_tbl <- bind_rows(logit_res); auc_tbl <- bind_rows(auc_res)
+write.csv(logit_tbl, "./Tables/logistic_participant_level_odds_ratios.csv", row.names = FALSE)
+write.csv(auc_tbl,   "./Tables/logistic_participant_level_AUC.csv", row.names = FALSE)
+knitr::kable(auc_tbl, digits = 2)
+```
+
+### 10.3 ROC curves and odds-ratio plots
+
+```{r logistic-plots, fig.width = 6, fig.height = 6, out.width = "55%"}
+for (oc in names(outcomes)) for (st in names(sets)) {
+    fn <- sprintf("./Plots/Logistic Regression/%s_ROC_%s.png", oc, gsub(" ", "_", st))
+    plot_both(fn, 1600, 1600, 220, {
+        par(pty = "s")
+        first <- TRUE; leg <- character(0)
+        for (tis in tissues) {
+            rc <- roc_store[[paste(oc, st, tis)]]
+            a  <- auc_tbl %>% filter(Outcome == oc, Predictors == st, Tissue == tis)
+            plot.roc(rc, add = !first, legacy.axes = TRUE, col = roc_cols[[tis]], lwd = 4, grid = FALSE,
+                     xlab = "False positive rate (1 - specificity)", ylab = "True positive rate (sensitivity)",
+                     main = sprintf("%s (%s): ROC", oc, st))
+            first <- FALSE
+            leg <- c(leg, sprintf("%s: AUC %.0f%% (corrected %.0f%%)", tis, 100 * a$AUC_apparent, 100 * a$AUC_optimism_corrected))
+        }
+        legend("bottomright", legend = leg, col = roc_cols[tissues], lwd = 4, cex = 0.8, bty = "n")
+    })
+    p_or <- logit_tbl %>% filter(Outcome == oc, Predictors == st) %>%
+        mutate(Biomarker = factor(Biomarker, levels = rev(or_label)),
+               lab = paste0("FDR = ", format(FDR, digits = 2))) %>%
+        ggplot(aes(`Odds Ratio (per 1 SD)`, Biomarker)) +
+        geom_vline(xintercept = 1, linetype = "dashed", colour = "red") +
+        geom_pointrange(aes(xmin = `Lower Bound`, xmax = `Upper Bound`), size = 0.4) +
+        geom_text(aes(label = lab), vjust = -1, size = 3) +
+        scale_x_log10() + facet_wrap(~Tissue) + theme_minimal() +
+        labs(x = "Odds ratio per 1 SD (95% CI)", y = "", title = sprintf("%s: participant-level logistic models (%s)", oc, st)) +
+        theme(axis.text = element_text(face = "bold", colour = "black"))
+    print(p_or)
+    ggsave(sprintf("./Plots/Logistic Regression/%s_OR_forest_%s.png", oc, gsub(" ", "_", st)), p_or, width = 12, height = 5, dpi = 300, bg = "white")
+}
+```
+
+### 10.4 Incremental value of the miRNAs over AMH and BMI
+
+For discrimination of PCOS from MF, the cross-validated AUC of a baseline model with AMH and BMI is compared with that of the miRNAs alone and of the baseline model with the miRNAs added (participant-level models per sample type; Firth correction if available; bootstrap optimism-corrected and repeated 5-fold cross-validated AUC).
+
+```{r logistic-incremental}
+inc_res <- list()
+for (tis in tissues) {
+    d <- adj_wide %>% filter(Tissue == tis) %>% as.data.frame()
+    d$y <- as.integer(d$Disease == "Pcos")
+    d[, mirs] <- scale(d[, mirs])
+    d$AMH_z <- as.numeric(scale(d$AMH)); d$BMI_z <- as.numeric(scale(d$BMI))
+    specs <- list(`AMH + BMI` = c("AMH_z", "BMI_z"), `miRNAs only` = mirs, `AMH + BMI + miRNAs` = c("AMH_z", "BMI_z", mirs))
+    for (nm in names(specs)) {
+        fml <- as.formula(paste("y ~", paste(specs[[nm]], collapse = " + ")))
+        obj <- fit_logit(fml, d); pr <- pred_logit(obj, fml, d)
+        rc <- roc(d$y, pr, quiet = TRUE, direction = "<", ci = TRUE)
+        ab <- auc_boot(fml, d); cv <- auc_cv(fml, d)
+        inc_res[[paste(tis, nm)]] <- tibble(Tissue = tis, Predictors = nm, n = nrow(d), events = sum(d$y),
+            AUC_apparent = ab[["apparent"]], AUC_CI_low = rc$ci[1], AUC_CI_high = rc$ci[3],
+            AUC_optimism_corrected = ab[["corrected"]], AUC_5fold_CV = cv, Method = obj$type)
+    }
+}
+inc_tbl <- bind_rows(inc_res) %>% mutate(Predictors = factor(Predictors, levels = c("AMH + BMI", "miRNAs only", "AMH + BMI + miRNAs")))
+write.csv(inc_tbl, "./Tables/logistic_incremental_value_over_AMH_BMI.csv", row.names = FALSE)
+knitr::kable(inc_tbl, digits = 2, caption = "PCOS vs MF: discrimination by AMH + BMI, by the miRNAs, and by both")
+p_inc <- ggplot(inc_tbl, aes(Predictors, AUC_5fold_CV, fill = Predictors)) + geom_col(width = 0.7) +
+    geom_hline(yintercept = 0.5, linetype = 2, colour = "grey40") + facet_wrap(~Tissue) + theme_minimal() +
+    scale_fill_manual(values = c("#7F7F7F", "#4F65A3", "#2E8B57")) + coord_cartesian(ylim = c(0.4, 1)) +
+    labs(x = "", y = "Cross-validated AUC (5-fold, 20 repeats)") + theme(axis.text.x = element_text(angle = 25, hjust = 1), legend.position = "none")
+print(p_inc)
+ggsave("./Plots/Logistic Regression/AUC_incremental_value_over_AMH_BMI.png", p_inc, width = 10, height = 5, dpi = 300, bg = "white")
+```
+
+## 11. Added-variable (partial regression) plots
+
+Each panel shows one model term after adjusting for the other terms, the reference gene and (in the primary model) age and BMI. The labels give the slope, the FDR of the term and the adjusted R-squared of the whole model.
+
+```{r avp-function}
+av_vars   <- c("DiseaseC", "StageC", "DiseaseC:StageC")
+av_labels <- c("Disease (PCOS vs MF)", "Stage (GV vs MII)", "Interaction\n(PCOS x stage)")
+disease_col <- c("deepskyblue", "salmon"); stage_pch <- c(21, 24)
+
+av_grid <- function(tis, bms_raw, file) {
+    plot_both(file, 2560, 1440, 150, {
+        par(mfrow = c(length(bms_raw), 3))
+        for (i in seq_along(bms_raw)) {
+            tg <- bms_raw[i]; m <- models[[paste(primary_model, tis, tg, sep = "|")]]; df <- fit_data[[paste(tis, tg, sep = "|")]]
+            bm <- targets$Biomarker[match(tg, targets$Target)]
+            ar2 <- format(summary(m)$adj.r.squared, digits = 3)
+            for (j in seq_along(av_vars)) {
+                par(mar = c(ifelse(i == length(bms_raw), 5.5, 2.5), ifelse(j == 1, 5.5, 2.5), ifelse(i == 1, 4, 2), 2), mgp = c(4, 1, 0))
+                suppressWarnings(avPlot(m, variable = av_vars[j], id = FALSE, col = disease_col[as.integer(df$Disease)],
+                       pch = stage_pch[as.integer(df$Stage)], cex = 2, frame.plot = FALSE, axes = FALSE,
+                       xlab = ifelse(i == length(bms_raw), paste0(av_labels[j], " | Others"), ""),
+                       ylab = ifelse(j == 1, paste0(bm, " | Others"), ""),
+                       main = ifelse(i == 1, paste0("Added Variable Plot: ", gsub("\n", " ", av_labels[j])), "")))
+                axis(1); axis(2)
+                u <- par("usr"); x0 <- u[1] + 0.05 * (u[2] - u[1])
+                fdr <- main_terms$FDR[main_terms$Tissue == tis & main_terms$Biomarker == bm & main_terms$term == av_vars[j]]
+                text(x0, u[3] + 0.92 * (u[4] - u[3]), bquote(hat(Y) == .(format(coef(m)[[av_vars[j]]], digits = 3)) %*% X[1]), adj = 0)
+                text(x0, u[3] + 0.82 * (u[4] - u[3]), paste0("FDR = ", format(fdr, digits = 3, scientific = TRUE)), adj = 0)
+                if (j == 1) text(x0, u[3] + 0.72 * (u[4] - u[3]), paste0("Adj.R-Squared = ", ar2), adj = 0)
+                if (i == length(bms_raw) && j == 3) {
+                    legend("top", legend = paste0("Disease: ", c("MF", "PCOS")), pt.bg = disease_col, col = disease_col, pch = 16, pt.cex = 1.25, bty = "n")
+                    legend("bottom", legend = paste0("Stage: ", c("MII", "GV")), pt.bg = "grey70", pch = stage_pch, pt.cex = 1.25, bty = "n")
+                }
+            }
+        }
+    })
+}
+```
+
+```{r avp-plots, fig.width = 16, fig.height = 9}
+av_grid("Cumulus", genes, "./Plots/AddedVariablePlots/ANCOVA_added_variable_genes.png")
+for (tis in tissues) av_grid(tis, mirs, sprintf("./Plots/AddedVariablePlots/ANCOVA_added_variable_miRNA_%s.png", tis))
+```
+
+## 12. Session information
+
+```{r session-info}
+sessionInfo()
+```
